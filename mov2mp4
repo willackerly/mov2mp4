@@ -13,7 +13,7 @@ usage() {
 mov2mp4 — Convert video files to .mp4
 
 USAGE:
-  mov2mp4 [directory]              Batch convert .mov/.MOV files (default: ~/Downloads)
+  mov2mp4 [directory]              Batch convert .mov/.MOV files (default: current directory)
   mov2mp4 -p FILE                  Generate a 6-second preview
   mov2mp4 -a FILE                  Generate all 4 variants
   mov2mp4 -s SIZE FILE             Encode to a target file size
@@ -36,7 +36,7 @@ VARIANTS:
               no audio. Tiny file for quick sharing.
 
 EXAMPLES:
-  mov2mp4                          Convert all .mov in ~/Downloads
+  mov2mp4                          Convert all .mov in current directory
   mov2mp4 /path/to/videos          Convert all .mov in a directory
   mov2mp4 -p video.mov             Generate preview of video.mov
   mov2mp4 -a video.mov             Generate orig, large, mobile, preview
@@ -335,7 +335,7 @@ generate_all() {
 
 # --- Batch mode ---
 batch_convert() {
-  local DIR="${1:-$HOME/Downloads}"
+  local DIR="${1:-.}"
   local CONVERTED="$DIR/converted"
 
   if [[ ! -d "$DIR" ]]; then

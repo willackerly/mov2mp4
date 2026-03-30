@@ -26,7 +26,7 @@ sudo apt install ffmpeg bc
 ## Usage
 
 ```
-mov2mp4                            Batch convert all .mov in ~/Downloads
+mov2mp4                            Batch convert all .mov in current directory
 mov2mp4 /path/to/videos            Batch convert .mov in a directory
 mov2mp4 -p video.mov               Generate a 6-second preview
 mov2mp4 -a video.mov               Generate all 4 variants

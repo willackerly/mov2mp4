@@ -35,7 +35,7 @@ subdirectory.
 .br
 Convert all .mov/.MOV files in
 .I directory
-(defaults to ~/Downloads).
+(defaults to the current directory).
 Creates \fB\-orig\fR, \fB\-large\fR, and \fB\-mobile\fR variants as
 appropriate for each file. Moves originals to a \fIconverted/\fR subdirectory.
 .TP
@@ -132,11 +132,11 @@ H.264 High 10 profile when naively transcoded. Many Android hardware
 decoders reject High 10, causing playback failures. This tool explicitly
 forces 8\-bit output to avoid this issue.
 .SH EXAMPLES
-Convert all .mov files in ~/Downloads:
+Convert all .mov files in the current directory:
 .PP
 .nf
   $ mov2mp4
-  Found 5 .mov file(s) in /Users/you/Downloads
+  Found 5 .mov file(s) in /Users/you/Videos
   === IMG_2862.MOV ===
     Video: hevc 1920x1080 yuv420p10le | Audio: aac
     [orig] Remuxing (fast copy)...
