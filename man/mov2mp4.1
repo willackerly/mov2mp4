@@ -1,0 +1,200 @@
+.TH MOV2MP4 1 "2026-03-29" "mov2mp4 1.0.0" "User Commands"
+.SH NAME
+mov2mp4 \- convert video files to universally compatible MP4
+.SH SYNOPSIS
+.B mov2mp4
+.RI [ directory ]
+.br
+.B mov2mp4
+.B \-p
+.I file
+.br
+.B mov2mp4
+.B \-a
+.I file
+.br
+.B mov2mp4
+.B \-s
+.I size
+.RI [ "\-o " output ]
+.I file
+.SH DESCRIPTION
+.B mov2mp4
+converts .mov and .MOV video files to .mp4 with variants optimized for
+different use cases. All transcodes produce 8\-bit H.264 (yuv420p) with AAC
+audio for universal playback on both iOS and Android.
+.PP
+In batch mode (the default), it processes all .mov/.MOV files in a directory,
+creates the appropriate variants, and moves the originals into a
+.I converted
+subdirectory.
+.SH MODES
+.TP
+.B Batch mode
+.BI mov2mp4\  [ directory ]
+.br
+Convert all .mov/.MOV files in
+.I directory
+(defaults to ~/Downloads).
+Creates \fB\-orig\fR, \fB\-large\fR, and \fB\-mobile\fR variants as
+appropriate for each file. Moves originals to a \fIconverted/\fR subdirectory.
+.TP
+.B Preview mode
+.BI mov2mp4\ \-p\  file
+.br
+Generate a 6\-second preview clip: first 2 seconds, middle 2 seconds, and
+last 2 seconds of the source. Output is 480p, 12fps, no audio.
+.TP
+.B All variants mode
+.BI mov2mp4\ \-a\  file
+.br
+Generate all four variants (orig, large, mobile, preview) for a single file.
+Does not move the original.
+.TP
+.B Target size mode
+.BI mov2mp4\ \-s\  size\  file
+.br
+Encode to a target file size using 2\-pass encoding with
+.B libx264
+preset slow. Accepts sizes like
+.BR 75m ", " 500k ", " 1g .
+.SH OPTIONS
+.TP
+.BR \-s ", " \-\-size " " \fISIZE\fR
+Target file size. Supports suffixes:
+.BR k / kb
+(kilobytes),
+.BR m / mb
+(megabytes),
+.BR g / gb
+(gigabytes). Case\-insensitive.
+.TP
+.BR \-o ", " \-\-output " " \fIPATH\fR
+Custom output file path. Only used with
+.BR \-s .
+.TP
+.BR \-p ", " \-\-preview
+Generate a preview clip only.
+.TP
+.BR \-a ", " \-\-all
+Generate all four variants for a single file.
+.TP
+.BR \-h ", " \-\-help
+Show usage information and exit.
+.TP
+.B \-\-version
+Show version and exit.
+.SH VARIANTS
+.TP
+.B \-orig
+Container swap (remux) from .mov to .mp4. Near\-instant, lossless copy of
+the original streams. Created only when the source video codec is H.264 or
+HEVC and audio is AAC (or absent), since these can be placed directly into
+an MP4 container without re\-encoding.
+.TP
+.B \-large
+Full\-resolution transcode to 8\-bit H.264 (High profile, yuv420p) with AAC
+audio at 192kbps. Uses CRF 18 for high quality. Created only when the
+source is not already universally compatible (e.g., 10\-bit HEVC from iPhone,
+ProRes, or non\-AAC audio).
+.TP
+.B \-mobile
+720p\-wide transcode to 8\-bit H.264 with AAC audio at 128kbps. Uses CRF 23
+for a good balance of quality and small file size. Always created.
+.TP
+.B \-preview
+6\-second clip composed of the first 2 seconds, middle 2 seconds, and last
+2 seconds of the source video. Scaled to 480p at 12fps with no audio.
+Produces very small files suitable for quick previews or thumbnails.
+If the source is shorter than 6 seconds, the entire video is used.
+.SH SUFFIX STRIPPING
+Output filenames automatically strip existing variant suffixes before
+appending new ones. This prevents names like
+.IR video\-orig\-mobile.mp4 .
+The following suffixes are stripped:
+.BR \-orig ", " \-large ", " \-mobile ", " \-preview ,
+and size suffixes like
+.BR \-75m ", " \-100k ", " \-1g .
+.PP
+For example:
+.nf
+  IMG_3518\-orig.mp4  \(-> with \-s 75m \(-> IMG_3518\-75m.mp4
+  clip\-orig\-75m.mp4  \(-> with \-p    \(-> clip\-preview.mp4
+.fi
+.SH COMPATIBILITY
+All transcoded outputs use the H.264 High profile with 8\-bit color
+(yuv420p) and AAC\-LC audio. This combination is supported by virtually
+all modern devices and messaging apps, including Signal on both iOS and
+Android.
+.PP
+iPhone videos recorded in HEVC (H.265) are often 10\-bit, which produces
+H.264 High 10 profile when naively transcoded. Many Android hardware
+decoders reject High 10, causing playback failures. This tool explicitly
+forces 8\-bit output to avoid this issue.
+.SH EXAMPLES
+Convert all .mov files in ~/Downloads:
+.PP
+.nf
+  $ mov2mp4
+  Found 5 .mov file(s) in /Users/you/Downloads
+  === IMG_2862.MOV ===
+    Video: hevc 1920x1080 yuv420p10le | Audio: aac
+    [orig] Remuxing (fast copy)...
+    [orig] Done \(-> 48M
+    [large] Transcoding to 8\-bit h264+aac (full res)...
+    [large] Done \(-> 45M
+    [mobile] Transcoding to 720px wide, 8\-bit...
+    [mobile] Done \(-> 8.0M
+.fi
+.PP
+Generate a preview:
+.PP
+.nf
+  $ mov2mp4 \-p video.mov
+  === Preview: video.mov ===
+    [preview] Segments: 0\-2s, 164.0\-166.0s, 328.1\-330.1s
+    [preview] Done \(-> 764K
+.fi
+.PP
+Encode to a target file size:
+.PP
+.nf
+  $ mov2mp4 \-s 75m video.mp4
+  Source: video.mp4
+    Resolution: 720x1280 (yuv420p10le)
+    Duration: 330.1s
+    Size: 194.4M
+    Target: 75.0M
+    Video bitrate: 1758k (2\-pass)
+    Pass 1/2...
+    Pass 2/2...
+    Done! Output: video\-75m.mp4
+    Result: 74.6M / 75.0M target (99.4%)
+.fi
+.PP
+Generate all variants for a single file:
+.PP
+.nf
+  $ mov2mp4 \-a video.mov
+  === video.mov \(-> video\-*.mp4 ===
+    [orig] Done \(-> 48M
+    [large] Done \(-> 45M
+    [mobile] Done \(-> 8.0M
+    [preview] Done \(-> 764K
+.fi
+.SH DEPENDENCIES
+.B ffmpeg
+and
+.B ffprobe
+must be installed and available in PATH.
+.B bc
+is used for arithmetic.
+.SH FILES
+In batch mode, original files are moved to a
+.I converted/
+subdirectory within the source directory.
+.SH AUTHOR
+Written with Claude Code.
+.SH SEE ALSO
+.BR ffmpeg (1),
+.BR ffprobe (1)

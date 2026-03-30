@@ -1,0 +1,513 @@
+#!/usr/bin/env bash
+set -uo pipefail
+
+# mov2mp4 — Convert video files to .mp4
+#
+# Batch mode:    mov2mp4 [directory]
+# Target size:   mov2mp4 -s SIZE FILE
+# Preview only:  mov2mp4 -p FILE
+# All variants:  mov2mp4 -a FILE
+
+usage() {
+  cat <<'USAGE'
+mov2mp4 — Convert video files to .mp4
+
+USAGE:
+  mov2mp4 [directory]              Batch convert .mov/.MOV files (default: ~/Downloads)
+  mov2mp4 -p FILE                  Generate a 6-second preview
+  mov2mp4 -a FILE                  Generate all 4 variants
+  mov2mp4 -s SIZE FILE             Encode to a target file size
+  mov2mp4 -s SIZE -o OUTPUT FILE   Same, with custom output path
+
+OPTIONS:
+  -s, --size SIZE     Target file size (e.g. 75m, 100m, 500k, 1g)
+  -o, --output PATH   Output file path (only with -s)
+  -p, --preview       Generate a 6-second preview (12fps, 480p: first/mid/last 2s)
+  -a, --all           Generate all variants: orig, large, mobile, preview
+  -h, --help          Show this help
+
+VARIANTS:
+  -orig       Container swap (remux). Fast, lossless. Created when source is
+              h264/hevc with aac audio and can be remuxed into mp4.
+  -large      Full-resolution transcode to 8-bit h264 + aac. Created when
+              source is not already universally compatible (e.g. 10-bit hevc).
+  -mobile     720p wide, 8-bit h264 + aac, CRF 23. Always created.
+  -preview    6 seconds (first 2s + middle 2s + last 2s), 480p, 12fps,
+              no audio. Tiny file for quick sharing.
+
+EXAMPLES:
+  mov2mp4                          Convert all .mov in ~/Downloads
+  mov2mp4 /path/to/videos          Convert all .mov in a directory
+  mov2mp4 -p video.mov             Generate preview of video.mov
+  mov2mp4 -a video.mov             Generate orig, large, mobile, preview
+  mov2mp4 -s 75m video.mp4         Encode to ~75MB (2-pass)
+  mov2mp4 -s 75m -o out.mp4 in.mp4 Target size with custom output name
+
+NOTES:
+  Batch mode moves originals to a "converted" subdirectory.
+  Output filenames strip existing suffixes (-orig, -large, -mobile, -preview,
+  -75m, etc.) to avoid names like video-orig-mobile.mp4.
+  All transcodes force 8-bit (yuv420p) for universal Android/iOS compatibility.
+  Requires ffmpeg and ffprobe.
+USAGE
+  exit 0
+}
+
+# Handle --long-options before getopts
+for arg in "$@"; do
+  case "$arg" in
+    --help)    usage ;;
+    --version) echo "mov2mp4 1.0.0"; exit 0 ;;
+  esac
+done
+
+# --- Strip known suffixes (-orig, -large, -mobile, -preview, -NNm, -NNk, -NNg) from a name ---
+strip_suffixes() {
+  local n="$1" prev=""
+  while [[ "$n" != "$prev" ]]; do
+    prev="$n"
+    n=$(echo "$n" | sed -E 's/-(orig|large|mobile|preview|[0-9]+[mMkKgG][bB]?)$//')
+  done
+  echo "$n"
+}
+
+# --- Parse size string to bytes ---
+parse_size() {
+  local s
+  s=$(echo "$1" | tr '[:upper:]' '[:lower:]')
+  local num unit
+  num=$(echo "$s" | sed 's/[^0-9.]//g')
+  unit=$(echo "$s" | sed 's/[0-9.]//g')
+  case "$unit" in
+    k|kb) echo "$(echo "$num * 1024" | bc | cut -d. -f1)" ;;
+    m|mb) echo "$(echo "$num * 1024 * 1024" | bc | cut -d. -f1)" ;;
+    g|gb) echo "$(echo "$num * 1024 * 1024 * 1024" | bc | cut -d. -f1)" ;;
+    *)    echo "$num" ;;
+  esac
+}
+
+# --- Probe helper (sets v_codec, a_codec, v_width, v_height, v_pix_fmt) ---
+probe() {
+  local src="$1"
+  v_codec=$(ffprobe -v error -select_streams v:0 -show_entries stream=codec_name -of csv=p=0 "$src" 2>/dev/null | tr -d ',' | head -1)
+  v_codec="${v_codec:-unknown}"
+  a_codec=$(ffprobe -v error -select_streams a:0 -show_entries stream=codec_name -of csv=p=0 "$src" 2>/dev/null | tr -d ',' | head -1)
+  a_codec="${a_codec:-none}"
+  v_width=$(ffprobe -v error -select_streams v:0 -show_entries stream=width -of csv=p=0 "$src" 2>/dev/null | tr -d ',' | head -1)
+  v_width="${v_width:-0}"
+  v_height=$(ffprobe -v error -select_streams v:0 -show_entries stream=height -of csv=p=0 "$src" 2>/dev/null | tr -d ',' | head -1)
+  v_height="${v_height:-0}"
+  v_pix_fmt=$(ffprobe -v error -select_streams v:0 -show_entries stream=pix_fmt -of csv=p=0 "$src" 2>/dev/null | tr -d ',' | head -1)
+  v_pix_fmt="${v_pix_fmt:-unknown}"
+}
+
+# --- Get duration in seconds ---
+get_duration() {
+  ffprobe -v error -show_entries format=duration -of csv=p=0 "$1" 2>/dev/null | tr -d ','
+}
+
+# --- Generate preview: 6s total (first 2s + middle 2s + last 2s), 480p, 12fps, no audio ---
+generate_preview() {
+  local src="$1"
+  local output="$2"
+
+  if [[ ! -f "$src" ]]; then
+    echo "Error: file '$src' not found" >&2
+    return 1
+  fi
+
+  local duration
+  duration=$(get_duration "$src")
+  if [[ -z "$duration" || "$duration" == "N/A" ]]; then
+    echo "Error: could not determine duration of '$src'" >&2
+    return 1
+  fi
+
+  # Calculate segment timestamps
+  local mid_start mid_end last_start
+  mid_start=$(echo "scale=3; ($duration / 2) - 1" | bc)
+  mid_end=$(echo "scale=3; ($duration / 2) + 1" | bc)
+  last_start=$(echo "scale=3; $duration - 2" | bc)
+
+  # Clamp: if video is < 6s, just scale the whole thing
+  local too_short
+  too_short=$(echo "$duration < 6" | bc)
+  if [[ "$too_short" -eq 1 ]]; then
+    echo "  [preview] Video < 6s, using entire video..."
+    ffmpeg -y -i "$src" \
+      -vf "scale=480:-2,fps=12" \
+      -c:v libx264 -preset fast -pix_fmt yuv420p \
+      -an -movflags +faststart \
+      "$output" 2>/dev/null
+  else
+    echo "  [preview] Segments: 0-2s, ${mid_start}-${mid_end}s, ${last_start}-${duration}s"
+    ffmpeg -y -i "$src" -filter_complex \
+      "[0:v]trim=0:2,setpts=PTS-STARTPTS[v1]; \
+       [0:v]trim=start=${mid_start}:end=${mid_end},setpts=PTS-STARTPTS[v2]; \
+       [0:v]trim=start=${last_start},setpts=PTS-STARTPTS[v3]; \
+       [v1][v2][v3]concat=n=3:v=1:a=0[vc]; \
+       [vc]scale=480:-2,fps=12[v]" \
+      -map "[v]" -an \
+      -c:v libx264 -preset fast -pix_fmt yuv420p \
+      -movflags +faststart \
+      "$output" 2>/dev/null
+  fi
+
+  if [[ -f "$output" ]]; then
+    echo "  [preview] Done → $(du -h "$output" | cut -f1)"
+    return 0
+  else
+    echo "  [preview] ERROR: failed to generate preview" >&2
+    return 1
+  fi
+}
+
+# --- Target size encode (2-pass) ---
+target_size_encode() {
+  local src="$1"
+  local target_bytes="$2"
+  local output="$3"
+
+  if [[ ! -f "$src" ]]; then
+    echo "Error: file '$src' not found" >&2
+    return 1
+  fi
+
+  local duration
+  duration=$(get_duration "$src")
+  if [[ -z "$duration" || "$duration" == "N/A" ]]; then
+    echo "Error: could not determine duration of '$src'" >&2
+    return 1
+  fi
+
+  probe "$src"
+  local src_size
+  src_size=$(stat -f%z "$src" 2>/dev/null || stat -c%s "$src" 2>/dev/null)
+
+  echo "Source: $(basename "$src")"
+  echo "  Resolution: ${v_width}x${v_height} (${v_pix_fmt})"
+  echo "  Duration:   ${duration}s"
+  echo "  Size:       $(echo "$src_size" | awk '{printf "%.1fM", $1/1024/1024}')"
+  echo "  Target:     $(echo "$target_bytes" | awk '{printf "%.1fM", $1/1024/1024}')"
+
+  local audio_bitrate=128000
+  local usable_bytes
+  usable_bytes=$(echo "$target_bytes * 0.99" | bc | cut -d. -f1)
+  local target_total_bitrate
+  target_total_bitrate=$(echo "($usable_bytes * 8) / $duration" | bc | cut -d. -f1)
+  local target_video_bitrate
+  target_video_bitrate=$(echo "$target_total_bitrate - $audio_bitrate" | bc | cut -d. -f1)
+
+  if [[ "$target_video_bitrate" -le 0 ]]; then
+    echo "Error: target size too small for this duration" >&2
+    return 1
+  fi
+
+  local vbr_k
+  vbr_k=$(echo "$target_video_bitrate / 1000" | bc)
+
+  echo "  Video bitrate: ${vbr_k}k (2-pass)"
+  echo ""
+
+  echo "  Pass 1/2..."
+  ffmpeg -y -i "$src" \
+    -c:v libx264 -preset slow -b:v "${vbr_k}k" -pix_fmt yuv420p \
+    -pass 1 -an -f null /dev/null 2>/dev/null
+
+  echo "  Pass 2/2..."
+  ffmpeg -y -i "$src" \
+    -c:v libx264 -preset slow -b:v "${vbr_k}k" -pix_fmt yuv420p \
+    -pass 2 \
+    -c:a aac -b:a 128k \
+    -movflags +faststart \
+    "$output" 2>/dev/null
+
+  rm -f ffmpeg2pass-0.log ffmpeg2pass-0.log.mbtree
+
+  local out_size
+  out_size=$(stat -f%z "$output" 2>/dev/null || stat -c%s "$output" 2>/dev/null)
+  local out_mb target_mb
+  out_mb=$(echo "$out_size" | awk '{printf "%.1f", $1/1024/1024}')
+  target_mb=$(echo "$target_bytes" | awk '{printf "%.1f", $1/1024/1024}')
+  local pct
+  pct=$(echo "scale=1; $out_size * 100 / $target_bytes" | bc)
+
+  echo ""
+  echo "  Done! Output: $output"
+  echo "  Result: ${out_mb}M / ${target_mb}M target (${pct}%)"
+}
+
+# --- Generate all 4 variants for a single file ---
+generate_all() {
+  local src="$1"
+
+  if [[ ! -f "$src" ]]; then
+    echo "Error: file '$src' not found" >&2
+    return 1
+  fi
+
+  local dir
+  dir="$(dirname "$src")"
+  local fname
+  fname="$(basename "$src")"
+  local fname_no_ext="${fname%.*}"
+  local name
+  name=$(strip_suffixes "$fname_no_ext")
+
+  local orig_out="$dir/${name}-orig.mp4"
+  local large_out="$dir/${name}-large.mp4"
+  local mobile_out="$dir/${name}-mobile.mp4"
+  local preview_out="$dir/${name}-preview.mp4"
+
+  echo "=== $fname → ${name}-*.mp4 ==="
+
+  probe "$src"
+  echo "  Video: ${v_codec} ${v_width}x${v_height} ${v_pix_fmt} | Audio: ${a_codec}"
+
+  local remuxable=false
+  if [[ "$v_codec" == "h264" || "$v_codec" == "hevc" || "$v_codec" == "h265" ]]; then
+    if [[ "$a_codec" == "aac" || "$a_codec" == "none" || -z "$a_codec" ]]; then
+      remuxable=true
+    fi
+  fi
+
+  local already_compatible=false
+  if [[ "$v_codec" == "h264" && "$v_pix_fmt" == "yuv420p" ]]; then
+    if [[ "$a_codec" == "aac" || "$a_codec" == "none" || -z "$a_codec" ]]; then
+      already_compatible=true
+    fi
+  fi
+
+  # ORIG
+  if $remuxable; then
+    echo "  [orig] Remuxing (fast copy)..."
+    if ffmpeg -y -i "$src" -c copy -movflags +faststart "$orig_out" 2>/dev/null; then
+      echo "  [orig] Done → $(du -h "$orig_out" | cut -f1)"
+    else
+      echo "  [orig] Remux failed, skipping"
+    fi
+  else
+    echo "  [orig] Skipped (codec ${v_codec} not remuxable to mp4)"
+  fi
+
+  # LARGE
+  if ! $already_compatible; then
+    echo "  [large] Transcoding to 8-bit h264+aac (full res)..."
+    if ffmpeg -y -i "$src" \
+      -c:v libx264 -preset fast -crf 18 -pix_fmt yuv420p \
+      -c:a aac -b:a 192k \
+      -movflags +faststart \
+      "$large_out" 2>/dev/null; then
+      echo "  [large] Done → $(du -h "$large_out" | cut -f1)"
+    else
+      echo "  [large] ERROR: transcode failed" >&2
+    fi
+  else
+    echo "  [large] Skipped (already h264 8-bit + aac)"
+  fi
+
+  # MOBILE
+  local mobile_width=720
+  if [[ "$v_width" -le "$mobile_width" ]]; then
+    echo "  [mobile] Transcoding to 8-bit (already <= ${mobile_width}px wide)..."
+    ffmpeg -y -i "$src" \
+      -c:v libx264 -preset fast -crf 23 -pix_fmt yuv420p \
+      -c:a aac -b:a 128k \
+      -movflags +faststart \
+      "$mobile_out" 2>/dev/null
+  else
+    echo "  [mobile] Transcoding to ${mobile_width}px wide, 8-bit..."
+    ffmpeg -y -i "$src" \
+      -c:v libx264 -preset fast -crf 23 -pix_fmt yuv420p \
+      -vf "scale=${mobile_width}:-2" \
+      -c:a aac -b:a 128k \
+      -movflags +faststart \
+      "$mobile_out" 2>/dev/null
+  fi
+  echo "  [mobile] Done → $(du -h "$mobile_out" | cut -f1)"
+
+  # PREVIEW
+  generate_preview "$src" "$preview_out"
+
+  echo ""
+  echo "  Source: $(du -h "$src" | cut -f1)"
+}
+
+# --- Batch mode ---
+batch_convert() {
+  local DIR="${1:-$HOME/Downloads}"
+  local CONVERTED="$DIR/converted"
+
+  if [[ ! -d "$DIR" ]]; then
+    echo "Error: directory '$DIR' does not exist" >&2
+    exit 1
+  fi
+
+  shopt -s nullglob
+  local files=("$DIR"/*.mov "$DIR"/*.MOV)
+  shopt -u nullglob
+
+  if [[ ${#files[@]} -eq 0 ]]; then
+    echo "No .mov files found in $DIR"
+    exit 0
+  fi
+
+  mkdir -p "$CONVERTED"
+  echo "Found ${#files[@]} .mov file(s) in $DIR"
+  echo ""
+
+  for src in "${files[@]}"; do
+    local base
+    base="$(basename "$src")"
+    local raw_name="${base%.*}"
+    local name
+    name=$(strip_suffixes "$raw_name")
+
+    local orig_out="$DIR/${name}-orig.mp4"
+    local large_out="$DIR/${name}-large.mp4"
+    local mobile_out="$DIR/${name}-mobile.mp4"
+
+    echo "=== $base ==="
+
+    probe "$src"
+    echo "  Video: ${v_codec} ${v_width}x${v_height} ${v_pix_fmt} | Audio: ${a_codec}"
+
+    local remuxable=false
+    if [[ "$v_codec" == "h264" || "$v_codec" == "hevc" || "$v_codec" == "h265" ]]; then
+      if [[ "$a_codec" == "aac" || "$a_codec" == "none" || -z "$a_codec" ]]; then
+        remuxable=true
+      fi
+    fi
+
+    local already_compatible=false
+    if [[ "$v_codec" == "h264" && "$v_pix_fmt" == "yuv420p" ]]; then
+      if [[ "$a_codec" == "aac" || "$a_codec" == "none" || -z "$a_codec" ]]; then
+        already_compatible=true
+      fi
+    fi
+
+    # ORIG
+    if $remuxable; then
+      echo "  [orig] Remuxing (fast copy)..."
+      if ffmpeg -y -i "$src" -c copy -movflags +faststart "$orig_out" 2>/dev/null; then
+        echo "  [orig] Done → $(du -h "$orig_out" | cut -f1)"
+      else
+        echo "  [orig] Remux failed, skipping orig"
+      fi
+    else
+      echo "  [orig] Skipped (codec ${v_codec} not remuxable to mp4)"
+    fi
+
+    # LARGE
+    if ! $already_compatible; then
+      echo "  [large] Transcoding to 8-bit h264+aac (full res)..."
+      if ffmpeg -y -i "$src" \
+        -c:v libx264 -preset fast -crf 18 -pix_fmt yuv420p \
+        -c:a aac -b:a 192k \
+        -movflags +faststart \
+        "$large_out" 2>/dev/null; then
+        echo "  [large] Done → $(du -h "$large_out" | cut -f1)"
+      else
+        echo "  [large] ERROR: transcode failed" >&2
+      fi
+    else
+      echo "  [large] Skipped (already h264 8-bit + aac)"
+    fi
+
+    # MOBILE
+    local mobile_width=720
+    if [[ "$v_width" -le "$mobile_width" ]]; then
+      echo "  [mobile] Transcoding to 8-bit (already <= ${mobile_width}px wide)..."
+      ffmpeg -y -i "$src" \
+        -c:v libx264 -preset fast -crf 23 -pix_fmt yuv420p \
+        -c:a aac -b:a 128k \
+        -movflags +faststart \
+        "$mobile_out" 2>/dev/null
+    else
+      echo "  [mobile] Transcoding to ${mobile_width}px wide, 8-bit..."
+      ffmpeg -y -i "$src" \
+        -c:v libx264 -preset fast -crf 23 -pix_fmt yuv420p \
+        -vf "scale=${mobile_width}:-2" \
+        -c:a aac -b:a 128k \
+        -movflags +faststart \
+        "$mobile_out" 2>/dev/null
+    fi
+    echo "  [mobile] Done → $(du -h "$mobile_out" | cut -f1)"
+
+    # Summary
+    local src_size
+    src_size=$(du -h "$src" | cut -f1)
+    echo "  Source was: ${src_size}"
+
+    mv "$src" "$CONVERTED/"
+    echo "  Moved original to converted/"
+    echo ""
+  done
+
+  echo "All done! Originals moved to $CONVERTED"
+}
+
+# --- Main ---
+TARGET_SIZE=""
+OUTPUT=""
+MODE=""
+
+while getopts "s:o:pahH" opt; do
+  case "$opt" in
+    s) TARGET_SIZE="$OPTARG" ;;
+    o) OUTPUT="$OPTARG" ;;
+    p) MODE="preview" ;;
+    a) MODE="all" ;;
+    h|H) usage ;;
+    *) usage ;;
+  esac
+done
+shift $((OPTIND - 1))
+
+case "$MODE" in
+  preview)
+    if [[ $# -lt 1 ]]; then
+      echo "Error: -p requires a FILE argument" >&2
+      exit 1
+    fi
+    src="$1"
+    dir="$(dirname "$src")"
+    fname="$(basename "$src")"
+    fname_no_ext="${fname%.*}"
+    clean_name=$(strip_suffixes "$fname_no_ext")
+    output="${OUTPUT:-$dir/${clean_name}-preview.mp4}"
+    echo "=== Preview: $fname ==="
+    generate_preview "$src" "$output"
+    ;;
+  all)
+    if [[ $# -lt 1 ]]; then
+      echo "Error: -a requires a FILE argument" >&2
+      exit 1
+    fi
+    generate_all "$1"
+    ;;
+  *)
+    if [[ -n "$TARGET_SIZE" ]]; then
+      if [[ $# -lt 1 ]]; then
+        echo "Error: -s requires a FILE argument" >&2
+        echo "Usage: mov2mp4 -s SIZE [-o OUTPUT] FILE" >&2
+        exit 1
+      fi
+      local_file="$1"
+      target_bytes=$(parse_size "$TARGET_SIZE")
+
+      if [[ -z "$OUTPUT" ]]; then
+        dir="$(dirname "$local_file")"
+        fname="$(basename "$local_file")"
+        fname_no_ext="${fname%.*}"
+        clean_name=$(strip_suffixes "$fname_no_ext")
+        size_label=$(echo "$TARGET_SIZE" | tr '[:upper:]' '[:lower:]')
+        OUTPUT="$dir/${clean_name}-${size_label}.mp4"
+      fi
+
+      target_size_encode "$local_file" "$target_bytes" "$OUTPUT"
+    else
+      batch_convert "${1:-}"
+    fi
+    ;;
+esac
